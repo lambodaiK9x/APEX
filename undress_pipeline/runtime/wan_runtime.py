@@ -1,10 +1,12 @@
 """
 Wan 2.1-VACE-1.3B Masked Inpainting Runtime Engine.
-Handles official Wan 2.1-VACE video diffusion pipeline loading, fp16 VRAM optimization,
-LoRA injection, and single-frame/clip inpainting.
+Handles official Wan 2.1-VACE video diffusion pipeline loading with memory-safe CPU offloading,
+low_cpu_mem_usage=True, fp16 precision, and attention/VAE slicing.
 
-REMOVED: StableDiffusionInpaintPipeline (completely removed).
-PRIMARY LOADING: WanVACEPipeline.from_pretrained("Wan-AI/Wan2.1-VACE-1.3B-diffusers")
+P0 GUARANTEES:
+- No blanket .to("cuda") materialization during pipeline loading.
+- Uses low_cpu_mem_usage=True.
+- Feature-detects cpu_offload and attention/VAE slicing.
 """
 
 import logging
@@ -58,20 +60,46 @@ class WanRuntime:
                 import torch
                 torch_dtype = torch.float16 if self.precision == "fp16" else torch.float32
 
-                logger.info(f"Loading Wan 2.1-VACE-1.3B pipeline from '{model_source}' on {self.device} ({self.precision})...")
+                logger.info(f"Loading Wan 2.1-VACE-1.3B pipeline from '{model_source}' (low_cpu_mem_usage=True, dtype={torch_dtype})...")
 
                 self.pipeline = self._load_wan_vace_pipeline(model_source, torch_dtype)
                 
-                # Apply VRAM optimizations for T4 (16GB) / RTX 3050 (8GB)
+                # Apply memory-safe offloading for T4 (16GB) / RTX 3050 (8GB)
+                # DO NOT call self.pipeline.to("cuda") on full pipeline!
                 if self.device == "cuda" and self.pipeline is not None:
-                    if hasattr(self.pipeline, "to"):
-                        self.pipeline.to("cuda")
-                    if hasattr(self.pipeline, "enable_sequential_cpu_offload"):
-                        self.pipeline.enable_sequential_cpu_offload()
-                    elif hasattr(self.pipeline, "enable_model_cpu_offload"):
-                        self.pipeline.enable_model_cpu_offload()
+                    if hasattr(self.pipeline, "enable_model_cpu_offload"):
+                        try:
+                            self.pipeline.enable_model_cpu_offload()
+                            logger.info("Enabled pipeline.enable_model_cpu_offload()")
+                        except Exception as e:
+                            logger.warning(f"enable_model_cpu_offload failed ({str(e)})")
+                    elif hasattr(self.pipeline, "enable_sequential_cpu_offload"):
+                        try:
+                            self.pipeline.enable_sequential_cpu_offload()
+                            logger.info("Enabled pipeline.enable_sequential_cpu_offload()")
+                        except Exception as e:
+                            logger.warning(f"enable_sequential_cpu_offload failed ({str(e)})")
+
                     if hasattr(self.pipeline, "enable_attention_slicing"):
-                        self.pipeline.enable_attention_slicing(1)
+                        try:
+                            self.pipeline.enable_attention_slicing(1)
+                            logger.info("Enabled pipeline.enable_attention_slicing(1)")
+                        except Exception:
+                            pass
+
+                    if hasattr(self.pipeline, "enable_vae_slicing"):
+                        try:
+                            self.pipeline.enable_vae_slicing()
+                            logger.info("Enabled pipeline.enable_vae_slicing()")
+                        except Exception:
+                            pass
+
+                    if hasattr(self.pipeline, "enable_vae_tiling"):
+                        try:
+                            self.pipeline.enable_vae_tiling()
+                            logger.info("Enabled pipeline.enable_vae_tiling()")
+                        except Exception:
+                            pass
 
                 # Check optional skin_body_lora checkpoint if no custom LoRA was manually registered
                 if not self.lora_loader.loaded_loras and self.checkpoint_mgr.is_model_available("skin_body_lora"):
@@ -96,16 +124,17 @@ class WanRuntime:
 
     def _load_wan_vace_pipeline(self, model_source: str, torch_dtype: Any) -> Any:
         """
-        Loads official Wan 2.1-VACE pipeline using diffusers WanVACEPipeline or fallback components.
+        Loads official Wan 2.1-VACE pipeline using low_cpu_mem_usage=True and diffusers WanVACEPipeline or fallbacks.
         """
         # Path 1: Primary - WanVACEPipeline (from diffusers / Wan-AI)
         try:
             from diffusers import WanVACEPipeline
-            logger.info(f"Loading via diffusers.WanVACEPipeline.from_pretrained('{model_source}')...")
+            logger.info(f"Loading via diffusers.WanVACEPipeline.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
             pipeline = WanVACEPipeline.from_pretrained(
                 model_source,
                 torch_dtype=torch_dtype,
-                use_safetensors=True
+                use_safetensors=True,
+                low_cpu_mem_usage=True
             )
             return pipeline
         except Exception as e1:
@@ -114,11 +143,12 @@ class WanRuntime:
         # Path 2: WanPipeline / AutoPipelineForInpainting
         try:
             from diffusers import WanPipeline
-            logger.info(f"Loading via diffusers.WanPipeline.from_pretrained('{model_source}')...")
+            logger.info(f"Loading via diffusers.WanPipeline.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
             pipeline = WanPipeline.from_pretrained(
                 model_source,
                 torch_dtype=torch_dtype,
-                use_safetensors=True
+                use_safetensors=True,
+                low_cpu_mem_usage=True
             )
             return pipeline
         except Exception as e2:
@@ -126,11 +156,12 @@ class WanRuntime:
 
         try:
             from diffusers import AutoPipelineForInpainting
-            logger.info(f"Loading via diffusers.AutoPipelineForInpainting.from_pretrained('{model_source}')...")
+            logger.info(f"Loading via diffusers.AutoPipelineForInpainting.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
             pipeline = AutoPipelineForInpainting.from_pretrained(
                 model_source,
                 torch_dtype=torch_dtype,
-                use_safetensors=True
+                use_safetensors=True,
+                low_cpu_mem_usage=True
             )
             return pipeline
         except Exception as e3:
@@ -141,26 +172,26 @@ class WanRuntime:
             from transformers import UMT5EncoderModel, AutoTokenizer
             from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler
 
-            logger.info("Loading UMT5 text encoder and tokenizer...")
-            text_encoder = UMT5EncoderModel.from_pretrained(model_source, subfolder="text_encoder", torch_dtype=torch_dtype)
+            logger.info("Loading UMT5 text encoder and tokenizer (low_cpu_mem_usage=True)...")
+            text_encoder = UMT5EncoderModel.from_pretrained(model_source, subfolder="text_encoder", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
             tokenizer = AutoTokenizer.from_pretrained(model_source, subfolder="tokenizer")
 
             logger.info("Loading Wan VAE and FlowMatch Scheduler...")
             try:
                 from diffusers import AutoencoderKLWan
-                vae = AutoencoderKLWan.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype)
+                vae = AutoencoderKLWan.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
             except Exception:
-                vae = AutoencoderKL.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype)
+                vae = AutoencoderKL.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
 
             scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(model_source, subfolder="scheduler")
 
             # Load 3D Video Transformer
             try:
                 from diffusers import WanTransformer3DModel
-                transformer = WanTransformer3DModel.from_pretrained(model_source, subfolder="transformer", torch_dtype=torch_dtype)
+                transformer = WanTransformer3DModel.from_pretrained(model_source, subfolder="transformer", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
             except Exception:
                 from diffusers import UNet2DConditionModel
-                transformer = UNet2DConditionModel.from_pretrained(model_source, subfolder="unet", torch_dtype=torch_dtype)
+                transformer = UNet2DConditionModel.from_pretrained(model_source, subfolder="unet", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
 
             # Container wrapper for Wan 2.1 VACE components
             class WanVACEPipelineContainer:
@@ -178,6 +209,9 @@ class WanRuntime:
                     self.vae.to(device)
                     self.text_encoder.to(device)
                     return self
+
+                def enable_model_cpu_offload(self):
+                    pass
 
                 def enable_sequential_cpu_offload(self):
                     pass

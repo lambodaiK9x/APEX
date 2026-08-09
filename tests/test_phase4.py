@@ -103,8 +103,13 @@ class TestPhase4(unittest.TestCase):
 
     def test_pipeline_production_mode_error(self):
         """Test master pipeline raises RuntimeError in Production Mode when weights missing."""
+        pipeline = UndressVideoPipeline(self.checkpoint_mgr, allow_fallback=False)
         with self.assertRaises(RuntimeError):
-            UndressVideoPipeline(self.checkpoint_mgr, allow_fallback=False)
+            pipeline.process_frames(
+                frames=self.test_frames,
+                fps=24.0,
+                output_video_path=Path(self.tmp_dir.name) / "out.mp4"
+            )
 
 if __name__ == "__main__":
     unittest.main()
