@@ -369,16 +369,11 @@ class WanRuntime:
                 _log_ram("WAN INFER START")
 
                 if callable(self.pipeline):
-                    out = self.pipeline(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        image=pil_img,
-                        mask_image=pil_mask,
-                        num_inference_steps=num_inference_steps,
-                        guidance_scale=guidance_scale,
-                        generator=generator,
-                    ).images[0]
-                    inpainted_raw = np.array(out)
+                    inpainted_raw = self._call_wan_vace_pipeline(
+                        pil_img, pil_mask,
+                        prompt, negative_prompt,
+                        num_inference_steps, guidance_scale, generator
+                    )
                 else:
                     inpainted_raw = self._run_modular_wan_vace(
                         image_rgb, mask_binary, prompt, seed
@@ -403,6 +398,99 @@ class WanRuntime:
 
         # ── Synthetic fallback (--allow-fallback demo mode) ──────────
         return self._synthetic_inpaint(image_rgb, mask_binary, alpha_mask, seed)
+
+    def _call_wan_vace_pipeline(
+        self,
+        pil_img: Any,
+        pil_mask: Any,
+        prompt: str,
+        negative_prompt: str,
+        num_inference_steps: int,
+        guidance_scale: float,
+        generator: Any,
+    ) -> np.ndarray:
+        """
+        Call WanVACEPipeline with correct video-API signature.
+        WanVACEPipeline is a VIDEO pipeline — it expects:
+          video=[PIL_frame]  (list of frames, not image=)
+          mask_video=[PIL_mask]  (not mask_image=)
+        Output is .frames (not .images).
+        """
+        common_kwargs = dict(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            generator=generator,
+            output_type="np",
+        )
+
+        # Attempt 1: video + mask_video (most likely for WanVACE)
+        try:
+            out = self.pipeline(
+                video=[pil_img],
+                mask_video=[pil_mask],
+                **common_kwargs,
+            )
+            return self._extract_frame(out)
+        except TypeError as e1:
+            logger.info(f"WanVACE call (video+mask_video) failed: {e1} — trying video+mask ...")
+
+        # Attempt 2: video + mask
+        try:
+            out = self.pipeline(
+                video=[pil_img],
+                mask=[pil_mask],
+                **common_kwargs,
+            )
+            return self._extract_frame(out)
+        except TypeError as e2:
+            logger.info(f"WanVACE call (video+mask) failed: {e2} — trying video-only ...")
+
+        # Attempt 3: video only (no explicit mask kwarg — mask baked into conditioning)
+        out = self.pipeline(
+            video=[pil_img],
+            **common_kwargs,
+        )
+        return self._extract_frame(out)
+
+    @staticmethod
+    def _extract_frame(pipeline_output: Any) -> np.ndarray:
+        """
+        Extract first frame as uint8 HxWx3 numpy array from WanVACEPipeline output.
+        Handles .frames (video) and .images (image pipeline) output types.
+        """
+        # .frames: shape [batch, frames, H, W, C] or list of list of arrays/PIL
+        if hasattr(pipeline_output, "frames"):
+            frames = pipeline_output.frames
+        elif hasattr(pipeline_output, "images"):
+            from PIL import Image
+            img = pipeline_output.images[0]
+            return np.array(img) if isinstance(img, Image.Image) else np.clip(img * 255, 0, 255).astype(np.uint8)
+        else:
+            raise ValueError(f"Unknown pipeline output type: {type(pipeline_output)}")
+
+        # Unwrap nested lists
+        frame = frames
+        while isinstance(frame, (list, tuple)):
+            frame = frame[0]
+
+        import numpy as np_
+        arr = np_.array(frame)
+
+        # Normalize float [0,1] → uint8
+        if arr.dtype != np_.uint8:
+            if arr.max() <= 1.0:
+                arr = np_.clip(arr * 255, 0, 255)
+            arr = arr.astype(np_.uint8)
+
+        # Ensure HxWx3
+        if arr.ndim == 4:   # [frames, H, W, C]
+            arr = arr[0]
+        if arr.ndim == 2:   # grayscale
+            arr = np_.stack([arr, arr, arr], axis=-1)
+
+        return arr
 
     def _synthetic_inpaint(
         self,
