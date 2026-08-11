@@ -2,18 +2,23 @@
 Wan 2.1-VACE-1.3B Masked Inpainting Runtime Engine.
 
 P0 MEMORY FIX (Colab T4):
-- PRIMARY: device_map="auto" + max_memory — loads tensors DIRECTLY to CUDA,
-  bypasses full CPU RAM materialization (~12-15 GB spike that causes interrupt).
-- FALLBACK: low_cpu_mem_usage=True + enable_model_cpu_offload()
-- NEVER calls blanket .to("cuda") on full pipeline.
-- Feature-detects all offload / slicing APIs before calling.
+- device_map="balanced" with max_memory {0:"10GiB", cpu:"12GiB"}
+  → loads 10 GB weights to CUDA, rest to CPU RAM
+  → leaves ~4.5 GB VRAM headroom for FFN/attention activations during inference
+- PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True reduces allocator fragmentation
+- Attention + VAE slicing always applied to cut peak activation memory further
+- NEVER calls blanket .to("cuda") on full pipeline
 """
 
 import logging
 import gc
+import os
 from pathlib import Path
 from typing import Optional, Any
 import numpy as np
+
+# Must be set BEFORE torch is imported — reduces CUDA allocator fragmentation
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from undress_pipeline.runtime.environment import get_device_info
 from undress_pipeline.runtime.checkpoint_manager import CheckpointManager
@@ -25,9 +30,11 @@ DEFAULT_PROMPT = "natural body skin, high quality skin texture, realistic lighti
 DEFAULT_NEGATIVE_PROMPT = "clothes, fabric, dress, shirt, pants, low quality, unnatural skin, artifacts"
 WAN_VACE_REPO = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
 
-# Conservative memory limits for Colab T4 (14.5 GB VRAM, ~12 GB system RAM)
-T4_GPU_MEMORY_LIMIT = "13GiB"
-T4_CPU_MEMORY_LIMIT  = "8GiB"
+# Memory budget for Colab T4 (14.5 GB VRAM, ~12 GB system RAM)
+# GPU: 10 GiB for weights → ~4.5 GB free for inference activations
+# CPU: 12 GiB for overflow weights
+T4_GPU_MEMORY_LIMIT = "10GiB"
+T4_CPU_MEMORY_LIMIT  = "12GiB"
 
 
 def _log_ram(label: str):
@@ -108,10 +115,12 @@ class WanRuntime:
 
                 self.pipeline = self._load_wan_vace_pipeline(model_source, torch_dtype)
 
-                # Apply offload / slicing ONLY when device_map was NOT used
-                # (device_map already handles placement; calling offload on top breaks it)
-                if self.device == "cuda" and self.pipeline is not None and not self._using_device_map:
-                    self._apply_memory_opts()
+                # Attention/VAE slicing: safe to apply even with device_map=balanced.
+                # CPU offload: only when device_map was NOT used (offload breaks device_map).
+                if self.device == "cuda" and self.pipeline is not None:
+                    self._apply_slicing_opts()  # always safe
+                    if not self._using_device_map:
+                        self._apply_cpu_offload()
 
                 _log_ram("WAN LOAD COMPLETE")
 
@@ -307,24 +316,13 @@ class WanRuntime:
     # Memory optimisation helpers
     # ------------------------------------------------------------------
 
-    def _apply_memory_opts(self):
-        """Apply CPU-offload and slicing when device_map was NOT used."""
+    def _apply_slicing_opts(self):
+        """
+        Apply attention / VAE slicing and tiling.
+        SAFE to call even when device_map='balanced' is active.
+        These reduce peak activation memory during inference.
+        """
         pipe = self.pipeline
-
-        # Prefer model_cpu_offload over sequential (less overhead)
-        if hasattr(pipe, "enable_model_cpu_offload"):
-            try:
-                pipe.enable_model_cpu_offload()
-                logger.info("Applied: enable_model_cpu_offload()")
-            except Exception as e:
-                logger.warning(f"enable_model_cpu_offload failed: {e}")
-        elif hasattr(pipe, "enable_sequential_cpu_offload"):
-            try:
-                pipe.enable_sequential_cpu_offload()
-                logger.info("Applied: enable_sequential_cpu_offload()")
-            except Exception as e:
-                logger.warning(f"enable_sequential_cpu_offload failed: {e}")
-
         for method, args in [
             ("enable_attention_slicing", (1,)),
             ("enable_vae_slicing",       ()),
@@ -334,8 +332,35 @@ class WanRuntime:
                 try:
                     getattr(pipe, method)(*args)
                     logger.info(f"Applied: {method}()")
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"{method} skipped: {e}")
+
+    def _apply_cpu_offload(self):
+        """
+        Apply CPU offload hooks (only when device_map was NOT used).
+        Calling these after device_map breaks layer placement.
+        """
+        pipe = self.pipeline
+        # Prefer model_cpu_offload (less overhead than sequential)
+        if hasattr(pipe, "enable_model_cpu_offload"):
+            try:
+                pipe.enable_model_cpu_offload()
+                logger.info("Applied: enable_model_cpu_offload()")
+                return
+            except Exception as e:
+                logger.warning(f"enable_model_cpu_offload failed: {e}")
+        if hasattr(pipe, "enable_sequential_cpu_offload"):
+            try:
+                pipe.enable_sequential_cpu_offload()
+                logger.info("Applied: enable_sequential_cpu_offload()")
+            except Exception as e:
+                logger.warning(f"enable_sequential_cpu_offload failed: {e}")
+
+    # Keep old name as alias for backward compat
+    def _apply_memory_opts(self):
+        self._apply_slicing_opts()
+        self._apply_cpu_offload()
+
 
     # ------------------------------------------------------------------
     # Inference
