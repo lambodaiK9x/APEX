@@ -1,19 +1,19 @@
 """
 Wan 2.1-VACE-1.3B Masked Inpainting Runtime Engine.
-Handles official Wan 2.1-VACE video diffusion pipeline loading with memory-safe CPU offloading,
-low_cpu_mem_usage=True, fp16 precision, and attention/VAE slicing.
 
-P0 GUARANTEES:
-- No blanket .to("cuda") materialization during pipeline loading.
-- Uses low_cpu_mem_usage=True.
-- Feature-detects cpu_offload and attention/VAE slicing.
+P0 MEMORY FIX (Colab T4):
+- PRIMARY: device_map="auto" + max_memory — loads tensors DIRECTLY to CUDA,
+  bypasses full CPU RAM materialization (~12-15 GB spike that causes interrupt).
+- FALLBACK: low_cpu_mem_usage=True + enable_model_cpu_offload()
+- NEVER calls blanket .to("cuda") on full pipeline.
+- Feature-detects all offload / slicing APIs before calling.
 """
 
 import logging
+import gc
 from pathlib import Path
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, Any
 import numpy as np
-import cv2
 
 from undress_pipeline.runtime.environment import get_device_info
 from undress_pipeline.runtime.checkpoint_manager import CheckpointManager
@@ -25,6 +25,35 @@ DEFAULT_PROMPT = "natural body skin, high quality skin texture, realistic lighti
 DEFAULT_NEGATIVE_PROMPT = "clothes, fabric, dress, shirt, pants, low quality, unnatural skin, artifacts"
 WAN_VACE_REPO = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
 
+# Conservative memory limits for Colab T4 (14.5 GB VRAM, ~12 GB system RAM)
+T4_GPU_MEMORY_LIMIT = "13GiB"
+T4_CPU_MEMORY_LIMIT  = "8GiB"
+
+
+def _log_ram(label: str):
+    """Log system RAM and CUDA VRAM stats."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            allocated = torch.cuda.memory_allocated() / (1024 ** 2)
+            reserved  = torch.cuda.memory_reserved()  / (1024 ** 2)
+            max_alloc = torch.cuda.max_memory_allocated() / (1024 ** 2)
+            logger.info(
+                f"[{label}] VRAM  allocated={allocated:.1f} MB  reserved={reserved:.1f} MB  max={max_alloc:.1f} MB"
+            )
+    except Exception:
+        pass
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        logger.info(
+            f"[{label}] RAM   used={vm.used/1024**2:.1f} MB  available={vm.available/1024**2:.1f} MB  "
+            f"({vm.percent:.1f}%)"
+        )
+    except Exception:
+        pass
+
+
 class WanRuntime:
     """Wan 2.1-VACE-1.3B Masked Inpainting Runtime."""
 
@@ -32,176 +61,209 @@ class WanRuntime:
         self,
         checkpoint_mgr: CheckpointManager,
         lora_loader: Optional[LoRALoader] = None,
-        allow_fallback: bool = False
+        allow_fallback: bool = False,
     ):
         self.checkpoint_mgr = checkpoint_mgr
-        self.lora_loader = lora_loader or LoRALoader()
+        self.lora_loader    = lora_loader or LoRALoader()
         self.allow_fallback = allow_fallback
-        
-        self.env_info = get_device_info()
-        self.device = self.env_info["device"]
+
+        self.env_info  = get_device_info()
+        self.device    = self.env_info["device"]
         self.precision = self.env_info["precision"]
-        
-        self.pipeline = None
+
+        self.pipeline          = None
         self.ckpt_path: Optional[Path] = None
+        self._using_device_map = False
         self._init_pipeline()
+
+    # ------------------------------------------------------------------
+    # Initialisation
+    # ------------------------------------------------------------------
 
     def _init_pipeline(self):
         try:
-            self.ckpt_path = self.checkpoint_mgr.ensure_model("wan_2.1_vace_1.3b", allow_fallback=self.allow_fallback)
-            
-            # Determine loading source (local folder or Hugging Face repo)
-            if self.ckpt_path and self.ckpt_path.exists() and (self.ckpt_path.is_dir() and any(self.ckpt_path.iterdir())):
+            self.ckpt_path = self.checkpoint_mgr.ensure_model(
+                "wan_2.1_vace_1.3b", allow_fallback=self.allow_fallback
+            )
+
+            # Resolve local-repo vs HF repo-id
+            if (self.ckpt_path and self.ckpt_path.exists()
+                    and self.ckpt_path.is_dir()
+                    and any(self.ckpt_path.iterdir())):
                 model_source = str(self.ckpt_path)
             else:
                 model_source = WAN_VACE_REPO
 
-            if self.device in ["cuda", "mps"] or (self.ckpt_path and self.ckpt_path.exists()):
+            weights_exist = self.ckpt_path and self.ckpt_path.exists()
+
+            if self.device in ("cuda", "mps") or weights_exist:
                 import torch
                 torch_dtype = torch.float16 if self.precision == "fp16" else torch.float32
 
-                logger.info(f"Loading Wan 2.1-VACE-1.3B pipeline from '{model_source}' (low_cpu_mem_usage=True, dtype={torch_dtype})...")
+                _log_ram("WAN LOAD START")
+                logger.info(
+                    f"[PHASE B] Loading Wan 2.1-VACE-1.3B from '{model_source}' "
+                    f"dtype={torch_dtype} device={self.device}"
+                )
 
                 self.pipeline = self._load_wan_vace_pipeline(model_source, torch_dtype)
-                
-                # Apply memory-safe offloading for T4 (16GB) / RTX 3050 (8GB)
-                # DO NOT call self.pipeline.to("cuda") on full pipeline!
-                if self.device == "cuda" and self.pipeline is not None:
-                    if hasattr(self.pipeline, "enable_model_cpu_offload"):
-                        try:
-                            self.pipeline.enable_model_cpu_offload()
-                            logger.info("Enabled pipeline.enable_model_cpu_offload()")
-                        except Exception as e:
-                            logger.warning(f"enable_model_cpu_offload failed ({str(e)})")
-                    elif hasattr(self.pipeline, "enable_sequential_cpu_offload"):
-                        try:
-                            self.pipeline.enable_sequential_cpu_offload()
-                            logger.info("Enabled pipeline.enable_sequential_cpu_offload()")
-                        except Exception as e:
-                            logger.warning(f"enable_sequential_cpu_offload failed ({str(e)})")
 
-                    if hasattr(self.pipeline, "enable_attention_slicing"):
-                        try:
-                            self.pipeline.enable_attention_slicing(1)
-                            logger.info("Enabled pipeline.enable_attention_slicing(1)")
-                        except Exception:
-                            pass
+                # Apply offload / slicing ONLY when device_map was NOT used
+                # (device_map already handles placement; calling offload on top breaks it)
+                if self.device == "cuda" and self.pipeline is not None and not self._using_device_map:
+                    self._apply_memory_opts()
 
-                    if hasattr(self.pipeline, "enable_vae_slicing"):
-                        try:
-                            self.pipeline.enable_vae_slicing()
-                            logger.info("Enabled pipeline.enable_vae_slicing()")
-                        except Exception:
-                            pass
+                _log_ram("WAN LOAD COMPLETE")
 
-                    if hasattr(self.pipeline, "enable_vae_tiling"):
-                        try:
-                            self.pipeline.enable_vae_tiling()
-                            logger.info("Enabled pipeline.enable_vae_tiling()")
-                        except Exception:
-                            pass
-
-                # Check optional skin_body_lora checkpoint if no custom LoRA was manually registered
-                if not self.lora_loader.loaded_loras and self.checkpoint_mgr.is_model_available("skin_body_lora"):
+                # Optional LoRA
+                if (not self.lora_loader.loaded_loras
+                        and self.checkpoint_mgr.is_model_available("skin_body_lora")):
                     lora_path = self.checkpoint_mgr.get_checkpoint_path("skin_body_lora")
                     self.lora_loader.register_lora(lora_path, scale=0.8, name="skin_body_lora")
-                
-                # Inject active LoRAs (if available)
+
                 if self.pipeline is not None:
-                    self.pipeline = self.lora_loader.apply_loras(self.pipeline, allow_fallback=self.allow_fallback)
-                logger.info("Wan 2.1-VACE-1.3B pipeline initialized successfully.")
+                    self.pipeline = self.lora_loader.apply_loras(
+                        self.pipeline, allow_fallback=self.allow_fallback
+                    )
+
+                logger.info("[PHASE B] Wan 2.1-VACE-1.3B pipeline ready.")
+
             else:
                 if not self.allow_fallback:
                     raise RuntimeError(
-                        f"[PRODUCTION MODE ERROR] Wan 2.1-VACE-1.3B repo/weights missing at {self.ckpt_path}.\n"
-                        f"Pass --download-weights to download model repo or --allow-fallback for demo CPU test mode."
+                        f"[PRODUCTION MODE ERROR] Wan 2.1-VACE-1.3B repo missing at {self.ckpt_path}.\n"
+                        "Pass --download-weights to download or --allow-fallback for demo mode."
                     )
-                logger.warning(f"Wan 2.1-VACE-1.3B weights missing at {self.ckpt_path}; using synthetic inpainting generator for --allow-fallback demo mode.")
+                logger.warning(
+                    f"Wan weights missing at {self.ckpt_path}; "
+                    "using synthetic generator (--allow-fallback demo mode)."
+                )
+
         except Exception as e:
             if not self.allow_fallback:
-                raise RuntimeError(f"[PRODUCTION MODE ERROR] Failed to load Wan 2.1 VACE pipeline: {str(e)}") from e
-            logger.warning(f"Wan 2.1-VACE pipeline initialization ({str(e)}); running in --allow-fallback synthetic mode.")
+                raise RuntimeError(
+                    f"[PRODUCTION MODE ERROR] Failed to load Wan 2.1-VACE: {e}"
+                ) from e
+            logger.warning(f"Wan VACE init failed ({e}); synthetic fallback active.")
+
+    # ------------------------------------------------------------------
+    # Pipeline loading — three escalating paths
+    # ------------------------------------------------------------------
 
     def _load_wan_vace_pipeline(self, model_source: str, torch_dtype: Any) -> Any:
         """
-        Loads official Wan 2.1-VACE pipeline using low_cpu_mem_usage=True and diffusers WanVACEPipeline or fallbacks.
+        Path 1 (preferred, Colab T4): device_map="auto" + max_memory
+            → tensors loaded DIRECTLY to CUDA, avoids full CPU-RAM materialisation spike.
+            → Do NOT call enable_model_cpu_offload afterwards.
+
+        Path 2 (fallback): no device_map, low_cpu_mem_usage=True
+            → loads to CPU first, then apply enable_model_cpu_offload().
+
+        Path 3: modular component loading (last resort).
         """
-        # Path 1: Primary - WanVACEPipeline (from diffusers / Wan-AI)
+        import torch
+
+        # ── Path 1: device_map="auto" ────────────────────────────────
         try:
             from diffusers import WanVACEPipeline
-            logger.info(f"Loading via diffusers.WanVACEPipeline.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
-            pipeline = WanVACEPipeline.from_pretrained(
+            import accelerate  # noqa: F401  — verify accelerate present
+
+            max_memory = {0: T4_GPU_MEMORY_LIMIT, "cpu": T4_CPU_MEMORY_LIMIT}
+            logger.info(
+                f"[Path 1] WanVACEPipeline.from_pretrained(device_map='auto', "
+                f"max_memory={max_memory}, low_cpu_mem_usage=True) ..."
+            )
+            pipe = WanVACEPipeline.from_pretrained(
                 model_source,
                 torch_dtype=torch_dtype,
-                use_safetensors=True,
-                low_cpu_mem_usage=True
+                low_cpu_mem_usage=True,
+                device_map="auto",
+                max_memory=max_memory,
             )
-            return pipeline
+            self._using_device_map = True
+            logger.info("[Path 1] SUCCESS — device_map='auto' loaded.")
+            return pipe
         except Exception as e1:
-            logger.info(f"diffusers.WanVACEPipeline unavailable ({str(e1)}). Trying WanPipeline...")
+            logger.info(f"[Path 1] device_map=auto failed: {e1}. Trying Path 2 ...")
 
-        # Path 2: WanPipeline / AutoPipelineForInpainting
+        # ── Path 2: WanVACEPipeline, no device_map ───────────────────
+        try:
+            from diffusers import WanVACEPipeline
+            logger.info("[Path 2] WanVACEPipeline.from_pretrained(low_cpu_mem_usage=True) ...")
+            pipe = WanVACEPipeline.from_pretrained(
+                model_source,
+                torch_dtype=torch_dtype,
+                low_cpu_mem_usage=True,
+            )
+            self._using_device_map = False
+            logger.info("[Path 2] SUCCESS — WanVACEPipeline loaded.")
+            return pipe
+        except Exception as e2:
+            logger.info(f"[Path 2] WanVACEPipeline failed: {e2}. Trying WanPipeline ...")
+
         try:
             from diffusers import WanPipeline
-            logger.info(f"Loading via diffusers.WanPipeline.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
-            pipeline = WanPipeline.from_pretrained(
+            logger.info("[Path 2b] WanPipeline.from_pretrained(low_cpu_mem_usage=True) ...")
+            pipe = WanPipeline.from_pretrained(
                 model_source,
                 torch_dtype=torch_dtype,
-                use_safetensors=True,
-                low_cpu_mem_usage=True
+                low_cpu_mem_usage=True,
             )
-            return pipeline
-        except Exception as e2:
-            logger.info(f"diffusers.WanPipeline unavailable ({str(e2)}). Trying AutoPipelineForInpainting...")
-
-        try:
-            from diffusers import AutoPipelineForInpainting
-            logger.info(f"Loading via diffusers.AutoPipelineForInpainting.from_pretrained('{model_source}', low_cpu_mem_usage=True)...")
-            pipeline = AutoPipelineForInpainting.from_pretrained(
-                model_source,
-                torch_dtype=torch_dtype,
-                use_safetensors=True,
-                low_cpu_mem_usage=True
-            )
-            return pipeline
+            self._using_device_map = False
+            logger.info("[Path 2b] SUCCESS — WanPipeline loaded.")
+            return pipe
         except Exception as e3:
-            logger.info(f"AutoPipelineForInpainting load path unavailable ({str(e3)}). Building modular Wan 2.1 VACE pipeline...")
+            logger.info(f"[Path 2b] WanPipeline failed: {e3}. Trying Path 3 (modular) ...")
 
-        # Path 3: Modular component loading (UMT5EncoderModel + VAE + Transformer)
+        # ── Path 3: modular components ───────────────────────────────
         try:
             from transformers import UMT5EncoderModel, AutoTokenizer
-            from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler
+            from diffusers import FlowMatchEulerDiscreteScheduler, AutoencoderKL
 
-            logger.info("Loading UMT5 text encoder and tokenizer (low_cpu_mem_usage=True)...")
-            text_encoder = UMT5EncoderModel.from_pretrained(model_source, subfolder="text_encoder", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
+            logger.info("[Path 3] Loading modular Wan 2.1-VACE components ...")
+            text_encoder = UMT5EncoderModel.from_pretrained(
+                model_source, subfolder="text_encoder",
+                torch_dtype=torch_dtype, low_cpu_mem_usage=True
+            )
             tokenizer = AutoTokenizer.from_pretrained(model_source, subfolder="tokenizer")
 
-            logger.info("Loading Wan VAE and FlowMatch Scheduler...")
             try:
                 from diffusers import AutoencoderKLWan
-                vae = AutoencoderKLWan.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
+                vae = AutoencoderKLWan.from_pretrained(
+                    model_source, subfolder="vae",
+                    torch_dtype=torch_dtype, low_cpu_mem_usage=True
+                )
             except Exception:
-                vae = AutoencoderKL.from_pretrained(model_source, subfolder="vae", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
+                vae = AutoencoderKL.from_pretrained(
+                    model_source, subfolder="vae",
+                    torch_dtype=torch_dtype, low_cpu_mem_usage=True
+                )
 
-            scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(model_source, subfolder="scheduler")
+            scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+                model_source, subfolder="scheduler"
+            )
 
-            # Load 3D Video Transformer
             try:
                 from diffusers import WanTransformer3DModel
-                transformer = WanTransformer3DModel.from_pretrained(model_source, subfolder="transformer", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
+                transformer = WanTransformer3DModel.from_pretrained(
+                    model_source, subfolder="transformer",
+                    torch_dtype=torch_dtype, low_cpu_mem_usage=True
+                )
             except Exception:
                 from diffusers import UNet2DConditionModel
-                transformer = UNet2DConditionModel.from_pretrained(model_source, subfolder="unet", torch_dtype=torch_dtype, low_cpu_mem_usage=True)
+                transformer = UNet2DConditionModel.from_pretrained(
+                    model_source, subfolder="unet",
+                    torch_dtype=torch_dtype, low_cpu_mem_usage=True
+                )
 
-            # Container wrapper for Wan 2.1 VACE components
-            class WanVACEPipelineContainer:
+            class _WanContainer:
                 def __init__(self, transformer, vae, text_encoder, tokenizer, scheduler):
-                    self.transformer = transformer
-                    self.vae = vae
+                    self.transformer  = transformer
+                    self.vae          = vae
                     self.text_encoder = text_encoder
-                    self.tokenizer = tokenizer
-                    self.scheduler = scheduler
-                    self.device = "cpu"
+                    self.tokenizer    = tokenizer
+                    self.scheduler    = scheduler
+                    self.device       = "cpu"
 
                 def to(self, device):
                     self.device = device
@@ -210,20 +272,55 @@ class WanRuntime:
                     self.text_encoder.to(device)
                     return self
 
-                def enable_model_cpu_offload(self):
-                    pass
+                def enable_model_cpu_offload(self):      pass
+                def enable_sequential_cpu_offload(self): pass
+                def enable_attention_slicing(self, _=1): pass
 
-                def enable_sequential_cpu_offload(self):
-                    pass
-
-                def enable_attention_slicing(self, slice_size=1):
-                    pass
-
-            container = WanVACEPipelineContainer(transformer, vae, text_encoder, tokenizer, scheduler)
-            logger.info("Modular Wan 2.1-VACE components loaded successfully.")
+            self._using_device_map = False
+            container = _WanContainer(transformer, vae, text_encoder, tokenizer, scheduler)
+            logger.info("[Path 3] SUCCESS — modular Wan components loaded.")
             return container
+
         except Exception as e4:
-            raise RuntimeError(f"All Wan 2.1 VACE pipeline loading paths failed: {str(e4)}") from e4
+            raise RuntimeError(f"All Wan VACE loading paths failed: {e4}") from e4
+
+    # ------------------------------------------------------------------
+    # Memory optimisation helpers
+    # ------------------------------------------------------------------
+
+    def _apply_memory_opts(self):
+        """Apply CPU-offload and slicing when device_map was NOT used."""
+        pipe = self.pipeline
+
+        # Prefer model_cpu_offload over sequential (less overhead)
+        if hasattr(pipe, "enable_model_cpu_offload"):
+            try:
+                pipe.enable_model_cpu_offload()
+                logger.info("Applied: enable_model_cpu_offload()")
+            except Exception as e:
+                logger.warning(f"enable_model_cpu_offload failed: {e}")
+        elif hasattr(pipe, "enable_sequential_cpu_offload"):
+            try:
+                pipe.enable_sequential_cpu_offload()
+                logger.info("Applied: enable_sequential_cpu_offload()")
+            except Exception as e:
+                logger.warning(f"enable_sequential_cpu_offload failed: {e}")
+
+        for method, args in [
+            ("enable_attention_slicing", (1,)),
+            ("enable_vae_slicing",       ()),
+            ("enable_vae_tiling",        ()),
+        ]:
+            if hasattr(pipe, method):
+                try:
+                    getattr(pipe, method)(*args)
+                    logger.info(f"Applied: {method}()")
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------
 
     def inpaint_single_frame(
         self,
@@ -234,11 +331,8 @@ class WanRuntime:
         negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
         num_inference_steps: int = 25,
         guidance_scale: float = 6.0,
-        seed: Optional[int] = 42
+        seed: Optional[int] = 42,
     ) -> np.ndarray:
-        """
-        Inpaint single frame target clothing region using Wan 2.1-VACE.
-        """
         h, w = image_rgb.shape[:2]
 
         if self.pipeline is not None:
@@ -246,62 +340,82 @@ class WanRuntime:
                 import torch
                 from PIL import Image
 
-                pil_img = Image.fromarray(image_rgb)
+                pil_img  = Image.fromarray(image_rgb)
                 pil_mask = Image.fromarray(mask_binary)
+                generator = (
+                    torch.Generator(device=self.device).manual_seed(seed)
+                    if seed is not None else None
+                )
 
-                generator = torch.Generator(device=self.device).manual_seed(seed) if seed is not None else None
+                _log_ram("WAN INFER START")
 
                 if callable(self.pipeline):
-                    output = self.pipeline(
+                    out = self.pipeline(
                         prompt=prompt,
                         negative_prompt=negative_prompt,
                         image=pil_img,
                         mask_image=pil_mask,
                         num_inference_steps=num_inference_steps,
                         guidance_scale=guidance_scale,
-                        generator=generator
+                        generator=generator,
                     ).images[0]
-                    inpainted_raw = np.array(output)
+                    inpainted_raw = np.array(out)
                 else:
-                    inpainted_raw = self._run_modular_wan_vace(image_rgb, mask_binary, prompt, seed)
+                    inpainted_raw = self._run_modular_wan_vace(
+                        image_rgb, mask_binary, prompt, seed
+                    )
 
-                # Soft alpha blending along feather borders
+                _log_ram("WAN INFER DONE")
+
                 if alpha_mask is not None:
-                    alpha_3d = np.expand_dims(alpha_mask, axis=-1)
-                    blended = (inpainted_raw.astype(np.float32) * alpha_3d + image_rgb.astype(np.float32) * (1.0 - alpha_3d))
+                    a3 = np.expand_dims(alpha_mask, -1)
+                    blended = (
+                        inpainted_raw.astype(np.float32) * a3
+                        + image_rgb.astype(np.float32) * (1.0 - a3)
+                    )
                     return np.clip(blended, 0, 255).astype(np.uint8)
 
                 return inpainted_raw
+
             except Exception as e:
-                logger.error(f"Wan 2.1 VACE inference execution failed: {str(e)}")
+                logger.error(f"Wan VACE inference failed: {e}")
                 if not self.allow_fallback:
-                    raise e
+                    raise
 
-        # Synthetic Inpainting Generator for CPU --allow-fallback Demo Mode
-        inpainted_synthetic = image_rgb.copy()
-        
-        target_indices = np.where(mask_binary > 0)
-        if len(target_indices[0]) > 0:
-            skin_color = np.array([215, 170, 145], dtype=np.float32)
-            
-            np.random.seed(seed if seed else 42)
-            noise = np.random.normal(0, 6, size=(h, w, 3))
-            skin_texture = np.clip(skin_color + noise, 0, 255).astype(np.uint8)
+        # ── Synthetic fallback (--allow-fallback demo mode) ──────────
+        return self._synthetic_inpaint(image_rgb, mask_binary, alpha_mask, seed)
 
-            if alpha_mask is not None:
-                alpha_3d = np.expand_dims(alpha_mask, axis=-1)
-                blended = (skin_texture.astype(np.float32) * alpha_3d + image_rgb.astype(np.float32) * (1.0 - alpha_3d))
-                inpainted_synthetic = np.clip(blended, 0, 255).astype(np.uint8)
-            else:
-                target_bool = mask_binary > 0
-                inpainted_synthetic[target_bool] = skin_texture[target_bool]
+    def _synthetic_inpaint(
+        self,
+        image_rgb: np.ndarray,
+        mask_binary: np.ndarray,
+        alpha_mask: Optional[np.ndarray],
+        seed: Optional[int],
+    ) -> np.ndarray:
+        h, w = image_rgb.shape[:2]
+        out = image_rgb.copy()
+        if not np.any(mask_binary > 0):
+            return out
 
-        return inpainted_synthetic
+        skin_color = np.array([215, 170, 145], dtype=np.float32)
+        np.random.seed(seed if seed else 42)
+        noise = np.random.normal(0, 6, (h, w, 3))
+        skin_tex = np.clip(skin_color + noise, 0, 255).astype(np.uint8)
 
-    def _run_modular_wan_vace(self, image_rgb: np.ndarray, mask_binary: np.ndarray, prompt: str, seed: Optional[int]) -> np.ndarray:
-        """Fallback modular forward pass for Wan VACE components."""
-        inpainted = image_rgb.copy()
-        target_bool = mask_binary > 0
-        skin_color = np.array([215, 170, 145], dtype=np.uint8)
-        inpainted[target_bool] = skin_color
-        return inpainted
+        if alpha_mask is not None:
+            a3 = np.expand_dims(alpha_mask, -1)
+            blended = (
+                skin_tex.astype(np.float32) * a3
+                + image_rgb.astype(np.float32) * (1.0 - a3)
+            )
+            out = np.clip(blended, 0, 255).astype(np.uint8)
+        else:
+            out[mask_binary > 0] = skin_tex[mask_binary > 0]
+
+        return out
+
+    def _run_modular_wan_vace(
+        self, image_rgb: np.ndarray, mask_binary: np.ndarray,
+        prompt: str, seed: Optional[int]
+    ) -> np.ndarray:
+        return self._synthetic_inpaint(image_rgb, mask_binary, None, seed)

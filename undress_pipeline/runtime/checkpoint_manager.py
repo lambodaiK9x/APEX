@@ -59,8 +59,8 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "filename": "Wan2.1-VACE-1.3B",
         "repo_id": "Wan-AI/Wan2.1-VACE-1.3B-Diffusers",
         "url": "https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-Diffusers",
-        "description": "Wan 2.1-VACE-1.3B Masked Inpainting Model Repository",
-        "size_mb": 2800.0,
+        "description": "Wan 2.1-VACE-1.3B Diffusers Repository (transformer + VAE + UMT5 + scheduler)",
+        "size_mb": 19000.0,   # ~19 GB full Diffusers repo (NOT a single safetensors)
         "optional": False
     },
     "arcface": {
