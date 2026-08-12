@@ -172,16 +172,31 @@ class WanRuntime:
         """
         import torch
 
-        # ── Path 1: device_map="balanced" ─────────────────────────────
-        # "auto" is not supported in this diffusers build;
-        # "balanced" splits across CUDA + CPU within max_memory budget.
+        # ── Path 1: Standard loading + enable_model_cpu_offload() ────
+        # Bypasses accelerate big_modeling device_map overhead which causes
+        # System RAM spikes > 12.7GB and triggers Linux kernel OOM Killer (Signal 9).
         try:
             from diffusers import WanVACEPipeline
-            import accelerate  # noqa: F401  — verify accelerate present
+            logger.info("[Path 1] WanVACEPipeline.from_pretrained(low_cpu_mem_usage=True) ...")
+            pipe = WanVACEPipeline.from_pretrained(
+                model_source,
+                torch_dtype=torch_dtype,
+                low_cpu_mem_usage=True,
+            )
+            self._using_device_map = False
+            logger.info("[Path 1] SUCCESS — WanVACEPipeline loaded onto CPU/RAM safely.")
+            return pipe
+        except Exception as e1:
+            logger.info(f"[Path 1] WanVACEPipeline low_cpu_mem_usage load failed: {e1}. Trying device_map='balanced' ...")
+
+        # ── Path 2: device_map="balanced" fallback ────────────────────
+        try:
+            from diffusers import WanVACEPipeline
+            import accelerate  # noqa: F401
 
             max_memory = {0: T4_GPU_MEMORY_LIMIT, "cpu": T4_CPU_MEMORY_LIMIT}
             logger.info(
-                f"[Path 1] WanVACEPipeline.from_pretrained(device_map='balanced', "
+                f"[Path 2] WanVACEPipeline.from_pretrained(device_map='balanced', "
                 f"max_memory={max_memory}, low_cpu_mem_usage=True) ..."
             )
             pipe = WanVACEPipeline.from_pretrained(
@@ -192,27 +207,10 @@ class WanRuntime:
                 max_memory=max_memory,
             )
             self._using_device_map = True
-            logger.info("[Path 1] SUCCESS — device_map='balanced' loaded.")
+            logger.info("[Path 2] SUCCESS — device_map='balanced' loaded.")
             return pipe
-        except Exception as e1a:
-            logger.info(f"[Path 1a] device_map=balanced failed: {e1a}. Trying device_map=cuda ...")
-
-        try:
-            from diffusers import WanVACEPipeline
-            import accelerate  # noqa: F401
-
-            logger.info("[Path 1b] WanVACEPipeline.from_pretrained(device_map='cuda', low_cpu_mem_usage=True) ...")
-            pipe = WanVACEPipeline.from_pretrained(
-                model_source,
-                torch_dtype=torch_dtype,
-                low_cpu_mem_usage=True,
-                device_map="cuda",
-            )
-            self._using_device_map = True
-            logger.info("[Path 1b] SUCCESS — device_map='cuda' loaded.")
-            return pipe
-        except Exception as e1b:
-            logger.info(f"[Path 1b] device_map=cuda failed: {e1b}. Falling back to Path 2 ...")
+        except Exception as e2:
+            logger.info(f"[Path 2] device_map=balanced failed: {e2}. Trying Path 3 (modular) ...")
 
         # ── Path 2: WanVACEPipeline, no device_map ───────────────────
         try:
