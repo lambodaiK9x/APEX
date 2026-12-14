@@ -16,6 +16,14 @@ import os
 from pathlib import Path
 from typing import Optional, Any
 import numpy as np
+from PIL import Image
+
+WAN_MAX_AREA = 480 * 832  # tăng nếu còn VRAM
+
+def _wan_size(h0: int, w0: int, max_area: int = WAN_MAX_AREA, mult: int = 16):
+    """Giữ tỉ lệ ảnh gốc, làm tròn xuống bội số của 16. Trả về (h, w)."""
+    s = (max_area / (h0 * w0)) ** 0.5
+    return max(mult, int(h0 * s) // mult * mult), max(mult, int(w0 * s) // mult * mult)
 
 # Must be set BEFORE torch is imported — reduces CUDA allocator fragmentation
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -432,87 +440,46 @@ class WanRuntime:
         guidance_scale: float,
         generator: Any,
     ) -> np.ndarray:
-        """
-        Call WanVACEPipeline with correct video-API signature.
-        WanVACEPipeline is a VIDEO pipeline — it expects:
-          video=[PIL_frame]  (list of frames, not image=)
-          mask_video=[PIL_mask]  (not mask_image=)
-        Output is .frames (not .images).
-        """
-        common_kwargs = dict(
+        w0, h0 = pil_img.size                      # PIL: (W, H)
+        h, w = _wan_size(h0, w0)                   # 1280x720 -> h=832, w=464
+        img = pil_img.convert("RGB").resize((w, h), Image.LANCZOS)
+        mask = pil_mask.convert("L").resize((w, h), Image.NEAREST)
+
+        out = self.pipeline(
+            video=[img],
+            mask=[mask],                           # không phải mask_video
             prompt=prompt,
             negative_prompt=negative_prompt,
+            height=h,
+            width=w,
+            num_frames=1,                          # khớp với 1 frame điều kiện
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
             generator=generator,
             output_type="np",
         )
-
-        # Attempt 1: video + mask_video (most likely for WanVACE)
-        try:
-            out = self.pipeline(
-                video=[pil_img],
-                mask_video=[pil_mask],
-                **common_kwargs,
-            )
-            return self._extract_frame(out)
-        except TypeError as e1:
-            logger.info(f"WanVACE call (video+mask_video) failed: {e1} — trying video+mask ...")
-
-        # Attempt 2: video + mask
-        try:
-            out = self.pipeline(
-                video=[pil_img],
-                mask=[pil_mask],
-                **common_kwargs,
-            )
-            return self._extract_frame(out)
-        except TypeError as e2:
-            logger.info(f"WanVACE call (video+mask) failed: {e2} — trying video-only ...")
-
-        # Attempt 3: video only (no explicit mask kwarg — mask baked into conditioning)
-        out = self.pipeline(
-            video=[pil_img],
-            **common_kwargs,
-        )
-        return self._extract_frame(out)
+        arr = self._extract_frame(out)             # uint8 HxWx3, kích thước Wan
+        return np.array(Image.fromarray(arr).resize((w0, h0), Image.LANCZOS))
 
     @staticmethod
     def _extract_frame(pipeline_output: Any) -> np.ndarray:
-        """
-        Extract first frame as uint8 HxWx3 numpy array from WanVACEPipeline output.
-        Handles .frames (video) and .images (image pipeline) output types.
-        """
-        # .frames: shape [batch, frames, H, W, C] or list of list of arrays/PIL
-        if hasattr(pipeline_output, "frames"):
-            frames = pipeline_output.frames
-        elif hasattr(pipeline_output, "images"):
-            from PIL import Image
-            img = pipeline_output.images[0]
-            return np.array(img) if isinstance(img, Image.Image) else np.clip(img * 255, 0, 255).astype(np.uint8)
-        else:
+        data = getattr(pipeline_output, "frames", None)
+        if data is None:
+            data = getattr(pipeline_output, "images", None)
+        if data is None:
             raise ValueError(f"Unknown pipeline output type: {type(pipeline_output)}")
 
-        # Unwrap nested lists
-        frame = frames
-        while isinstance(frame, (list, tuple)):
-            frame = frame[0]
+        while isinstance(data, (list, tuple)):     # list-of-list / list PIL
+            data = data[0]
+        arr = np.array(data)
 
-        import numpy as np_
-        arr = np_.array(frame)
-
-        # Normalize float [0,1] → uint8
-        if arr.dtype != np_.uint8:
-            if arr.max() <= 1.0:
-                arr = np_.clip(arr * 255, 0, 255)
-            arr = arr.astype(np_.uint8)
-
-        # Ensure HxWx3
-        if arr.ndim == 4:   # [frames, H, W, C]
+        while arr.ndim > 3:                        # [B,F,H,W,C] -> [H,W,C]
             arr = arr[0]
-        if arr.ndim == 2:   # grayscale
-            arr = np_.stack([arr, arr, arr], axis=-1)
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
 
+        if arr.dtype != np.uint8:                  # output_type="np" là float 0..1
+            arr = (np.clip(arr, 0, 1) * 255).round().astype(np.uint8)
         return arr
 
     def _synthetic_inpaint(
